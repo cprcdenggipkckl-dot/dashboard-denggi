@@ -1359,70 +1359,73 @@ def build_ai_hover_card_html(
     )
 
 
-def build_status_wabak_tables(df, report_date):
-    """Menjana jadual WABAK TAMAT dan SENARAI WABAK AKTIF mengikut logik harian PKD."""
+def get_outbreak_snapshots_as_of(df, report_date, data_ref_date=None):
+    """Membina semula status titik-masa (point-in-time snapshot) semua wabak setakat `report_date`."""
     report_date = pd.Timestamp(report_date).normalize()
-    current_year = report_date.year
+    if data_ref_date is not None:
+        data_ref_date = pd.Timestamp(data_ref_date).normalize()
+    is_exact_ref = (data_ref_date is not None) and (report_date == data_ref_date)
 
     df_w = df[df["Jenis Kes"] == "Wabak"].dropna(subset=["Wabak No"]).copy()
     if df_w.empty:
-        return pd.DataFrame(), pd.DataFrame()
+        return []
 
-    if (
-        "Epid Tahun (Tkh Daftar)" in df_w.columns
-        and df_w["Epid Tahun (Tkh Daftar)"].notna().any()
-    ):
-        df_w["_yr"] = pd.to_numeric(
-            df_w["Epid Tahun (Tkh Daftar)"], errors="coerce"
-        ).fillna(df_w["Tarikh Daftar"].dt.year)
-    else:
-        fallback_dt = (
-            df_w["Tkh Notifikasi"].fillna(df_w["Tarikh Daftar"])
-            if "Tkh Notifikasi" in df_w.columns
-            else df_w["Tarikh Daftar"]
+    if "Tkh Notifikasi" in df_w.columns:
+        df_w["_t_case"] = (
+            df_w["Tkh Notifikasi"].fillna(df_w["Tarikh Daftar"]).dt.normalize()
         )
-        df_w["_yr"] = fallback_dt.dt.year
+    else:
+        df_w["_t_case"] = df_w["Tarikh Daftar"].dt.normalize()
 
-    df_w_yr = df_w[df_w["_yr"] == current_year]
-    ep_count_map = (
-        df_w_yr.groupby("Lokaliti (Alamat Semasa)")["Wabak No"].nunique().to_dict()
-    )
+    current_year = report_date.year
+    ep_count_map = {}
+    for (w_no_ep, lok_ep), g_ep in df_w.groupby(
+        ["Wabak No", "Lokaliti (Alamat Semasa)"]
+    ):
+        t_all_ep = g_ep["_t_case"].dropna().sort_values().tolist()
+        if not t_all_ep:
+            continue
+        if is_exact_ref:
+            t_m_ep = t_all_ep[1] if len(t_all_ep) >= 2 else t_all_ep[0]
+        else:
+            t_upto_ep = [t for t in t_all_ep if t <= report_date]
+            if len(t_all_ep) >= 2 and len(t_upto_ep) < 2:
+                continue
+            if not t_upto_ep:
+                continue
+            t_m_ep = t_upto_ep[1] if len(t_upto_ep) >= 2 else t_upto_ep[0]
 
-    tamat_rows = []
-    aktif_rows = []
+        if t_m_ep.year == current_year:
+            ep_count_map[lok_ep] = ep_count_map.get(lok_ep, 0) + 1
 
-    status_rank_map = {
-        "WABAK BARU": 0,
-        "WABAK TERKAWAL": 1,
-        "WABAK TAK TERKAWAL": 2,
-        "HOTSPOT": 3,
-    }
-
+    snapshots = []
     for (w_no, lok), grp in df_w.groupby(["Wabak No", "Lokaliti (Alamat Semasa)"]):
         raw_status = (
             str(grp["Wabak Status"].dropna().iloc[0]).strip()
             if grp["Wabak Status"].notna().any()
             else "Wabak Terkawal"
         )
-        status_upper = raw_status.upper()
+        raw_upper = raw_status.upper()
 
-        if "Tkh Notifikasi" in grp.columns:
-            t_series = (
-                grp["Tkh Notifikasi"]
-                .fillna(grp["Tarikh Daftar"])
-                .dropna()
-                .sort_values()
-                .tolist()
-            )
-        else:
-            t_series = grp["Tarikh Daftar"].dropna().sort_values().tolist()
-
-        if not t_series:
+        t_all = grp["_t_case"].dropna().sort_values().tolist()
+        if not t_all:
             continue
+
+        if is_exact_ref:
+            grp_sub = grp
+            t_series = t_all
+        else:
+            grp_sub = grp[grp["_t_case"].notna() & (grp["_t_case"] <= report_date)]
+            t_series = [t for t in t_all if t <= report_date]
+            if len(t_all) >= 2 and len(t_series) < 2:
+                continue
+            if not t_series:
+                continue
 
         t_mula = t_series[1] if len(t_series) >= 2 else t_series[0]
         t_last = max(t_series)
         t_tamat = t_last + pd.Timedelta(days=14)
+        jumlah_kes = len(grp_sub)
 
         kaw_val = (
             format_kaw_jagaan(grp["Pihak Pentadbir Lokaliti"].dropna().iloc[0])
@@ -1436,46 +1439,133 @@ def build_status_wabak_tables(df, report_date):
             and grp["Mukim/Zon (Alamat Semasa)"].notna().any()
             else "-"
         )
-        jumlah_kes = len(grp)
-        bil_episod = int(ep_count_map.get(lok, 1))
-        lok_raw = str(lok).strip()
-        lok_disp = clean_locality_display(lok_raw)
 
-        if "TAMAT" in status_upper:
-            if (report_date - pd.Timedelta(days=1)) <= t_tamat.normalize() <= report_date:
-                tempoh = max((t_tamat - t_mula).days, 1)
+        if is_exact_ref:
+            is_ended = "TAMAT" in raw_upper
+            eff_status_upper = "WABAK TAMAT (WT)" if is_ended else raw_upper
+            eff_status_title = "Wabak Tamat" if is_ended else raw_status
+        else:
+            if (
+                data_ref_date is not None
+                and report_date > data_ref_date
+                and "TAMAT" in raw_upper
+            ) or (report_date >= t_tamat.normalize()):
+                is_ended = True
+                eff_status_upper = "WABAK TAMAT (WT)"
+                eff_status_title = "Wabak Tamat"
+            else:
+                is_ended = False
+                days_elapsed = (report_date - t_mula.normalize()).days
+                if days_elapsed <= 0:
+                    eff_status_upper = "WABAK BARU"
+                    eff_status_title = "Wabak Baru"
+                elif days_elapsed > 30:
+                    eff_status_upper = "HOTSPOT"
+                    eff_status_title = "Hotspot"
+                elif days_elapsed > 14:
+                    eff_status_upper = "WABAK TAK TERKAWAL"
+                    eff_status_title = "Wabak Tak Terkawal"
+                else:
+                    eff_status_upper = "WABAK TERKAWAL"
+                    eff_status_title = "Wabak Terkawal"
+
+        tempoh = (
+            max((t_tamat - t_mula).days, 1)
+            if is_ended
+            else max((report_date - t_mula).days, 1)
+        )
+
+        c_7d = int(
+            (
+                (grp_sub["_t_case"] >= (report_date - pd.Timedelta(days=6)))
+                & (grp_sub["_t_case"] <= report_date)
+            ).sum()
+        )
+        c_prev7d = int(
+            (
+                (grp_sub["_t_case"] >= (report_date - pd.Timedelta(days=13)))
+                & (grp_sub["_t_case"] <= (report_date - pd.Timedelta(days=7)))
+            ).sum()
+        )
+
+        snapshots.append(
+            {
+                "w_no": w_no,
+                "lok_raw": str(lok).strip(),
+                "lok_disp": clean_locality_display(str(lok).strip()),
+                "kaw_val": kaw_val,
+                "parl_val": parl_val,
+                "is_ended": is_ended,
+                "status_upper": eff_status_upper,
+                "status_title": eff_status_title,
+                "t_mula": t_mula,
+                "t_last": t_last,
+                "t_tamat": t_tamat,
+                "tempoh": tempoh,
+                "jumlah_kes": jumlah_kes,
+                "bil_episod": max(int(ep_count_map.get(lok, 0)), 1),
+                "c_7d": c_7d,
+                "c_prev7d": c_prev7d,
+            }
+        )
+    return snapshots
+
+
+def build_status_wabak_tables(df, report_date, data_ref_date=None):
+    """Menjana jadual WABAK TAMAT dan SENARAI WABAK AKTIF secara dinamik setakat `report_date`."""
+    report_date = pd.Timestamp(report_date).normalize()
+    snapshots = get_outbreak_snapshots_as_of(df, report_date, data_ref_date)
+    if not snapshots:
+        return pd.DataFrame(), pd.DataFrame()
+
+    tamat_rows = []
+    aktif_rows = []
+    status_rank_map = {
+        "WABAK BARU": 0,
+        "WABAK TERKAWAL": 1,
+        "WABAK TAK TERKAWAL": 2,
+        "HOTSPOT": 3,
+    }
+
+    for s in snapshots:
+        if s["is_ended"]:
+            if (
+                (report_date - pd.Timedelta(days=1))
+                <= s["t_tamat"].normalize()
+                <= report_date
+            ):
                 tamat_rows.append(
                     {
-                        "Wabak No": w_no,
+                        "Wabak No": s["w_no"],
                         "STATUS WABAK": "WABAK TAMAT (WT)",
-                        "KAW JAGAAN": kaw_val,
-                        "PARLIMEN": parl_val,
-                        "LOKALITI": lok_disp,
-                        "_lok_raw": lok_raw,
-                        "JUMLAH KES": jumlah_kes,
-                        "BIL EPISOD": bil_episod,
-                        "TEMPOH WABAK": tempoh,
-                        "TARIKH MULA": fmt_date_short(t_mula),
-                        "TARIKH TAMAT": fmt_date_short(t_tamat),
+                        "KAW JAGAAN": s["kaw_val"],
+                        "PARLIMEN": s["parl_val"],
+                        "LOKALITI": s["lok_disp"],
+                        "_lok_raw": s["lok_raw"],
+                        "JUMLAH KES": s["jumlah_kes"],
+                        "BIL EPISOD": s["bil_episod"],
+                        "TEMPOH WABAK": s["tempoh"],
+                        "TARIKH MULA": fmt_date_short(s["t_mula"]),
+                        "TARIKH TAMAT": fmt_date_short(s["t_tamat"]),
                         "_rank": 0,
                     }
                 )
         else:
-            tempoh = max((report_date - t_mula).days, 1)
+            st_up = s["status_upper"]
             aktif_rows.append(
                 {
-                    "Wabak No": w_no,
-                    "STATUS WABAK": status_upper,
-                    "KAW JAGAAN": kaw_val,
-                    "PARLIMEN": parl_val,
-                    "LOKALITI": lok_disp,
-                    "_lok_raw": lok_raw,
-                    "JUMLAH KES": jumlah_kes,
-                    "BIL EPISOD": bil_episod,
-                    "TEMPOH WABAK": tempoh,
-                    "TARIKH MULA": fmt_date_short(t_mula),
-                    "TARIKH TAMAT": fmt_date_short(t_tamat),
-                    "_rank": status_rank_map.get(status_upper, 4),
+                    "Wabak No": s["w_no"],
+                    "STATUS WABAK": st_up,
+                    "KAW JAGAAN": s["kaw_val"],
+                    "PARLIMEN": s["parl_val"],
+                    "LOKALITI": s["lok_disp"],
+                    "_lok_raw": s["lok_raw"],
+                    "JUMLAH KES": s["jumlah_kes"],
+                    "BIL EPISOD": s["bil_episod"],
+                    "TEMPOH WABAK": s["tempoh"],
+                    "TARIKH MULA": fmt_date_short(s["t_mula"]),
+                    "TARIKH TAMAT": fmt_date_short(s["t_tamat"]),
+                    "_rank": status_rank_map.get(st_up, 4),
                 }
             )
 
@@ -1496,47 +1586,28 @@ def build_status_wabak_tables(df, report_date):
     return df_tamat, df_aktif
 
 
-def render_front_risk_radar_html(df, report_date):
-    """Membina grid eksekutif 'Radar Tahap Risiko Eskalasi' bercahaya (shimmer loop) & boleh klik terus ke Analisis Lokaliti."""
+def render_front_risk_radar_html(df, report_date, data_ref_date=None):
+    """Membina grid eksekutif 'Radar Tahap Risiko Eskalasi' secara dinamik setakat `report_date`."""
     report_date = pd.Timestamp(report_date).normalize()
-    df_act = df[
-        (df["Jenis Kes"] == "Wabak")
-        & (df["Wabak Status"].notna())
-        & (~df["Wabak Status"].astype(str).str.contains("Tamat", case=False, na=False))
-    ].dropna(subset=["Wabak No"]).copy()
+    snapshots = get_outbreak_snapshots_as_of(df, report_date, data_ref_date)
+    active_snaps = [s for s in snapshots if not s["is_ended"]]
 
-    if df_act.empty:
+    if not active_snaps:
         return "", []
 
     cards_html = []
     clickable_items = []
     risk_items = []
 
-    for (w_no, lok), grp in df_act.groupby(["Wabak No", "Lokaliti (Alamat Semasa)"]):
-        st_w = str(grp["Wabak Status"].iloc[0]).strip()
-        st_up = st_w.upper()
-        t_ser = (
-            grp["Tkh Notifikasi"].fillna(grp["Tarikh Daftar"])
-            if "Tkh Notifikasi" in grp.columns
-            else grp["Tarikh Daftar"]
-        )
-        t_list = t_ser.dropna().sort_values().tolist()
-        if not t_list:
-            continue
-        t_mula = t_list[1] if len(t_list) >= 2 else t_list[0]
-        tempoh = max((report_date - t_mula).days, 1)
-        kes = len(grp)
+    for s in active_snaps:
+        st_w = s["status_title"]
+        st_up = s["status_upper"]
+        tempoh = s["tempoh"]
+        kes = s["jumlah_kes"]
         vel = kes / tempoh
+        c_7d = s["c_7d"]
+        c_prev7d = s["c_prev7d"]
 
-        c_7d = int(
-            ((t_ser >= (report_date - pd.Timedelta(days=6))) & (t_ser <= report_date)).sum()
-        )
-        c_prev7d = int(
-            (
-                (t_ser >= (report_date - pd.Timedelta(days=13)))
-                & (t_ser <= (report_date - pd.Timedelta(days=7)))
-            ).sum()
-        )
         mom_pct = ((c_7d - c_prev7d) / max(c_prev7d, 1)) * 100.0
         mom_str = (
             f"+{c_7d} kes baharu"
@@ -1581,10 +1652,10 @@ def render_front_risk_radar_html(df, report_date):
             {
                 "score": score,
                 "vel": vel,
-                "lok_raw": str(lok).strip(),
-                "w_no_raw": w_no,
-                "lok_disp": clean_locality_display(lok),
-                "w_no": format_wabak_no(w_no),
+                "lok_raw": s["lok_raw"],
+                "w_no_raw": s["w_no"],
+                "lok_disp": s["lok_disp"],
+                "w_no": format_wabak_no(s["w_no"]),
                 "st_w": st_w,
                 "tier": tier,
                 "tier_cls": tier_cls,
@@ -1605,7 +1676,7 @@ def render_front_risk_radar_html(df, report_date):
                 "proj_14d": proj_14d,
                 "ci_l": ci_l,
                 "ci_u": ci_u,
-                "t_mula_str": fmt_date_short(t_mula),
+                "t_mula_str": fmt_date_short(s["t_mula"]),
             }
         )
 
@@ -1661,7 +1732,7 @@ def render_front_risk_radar_html(df, report_date):
         '<div class="risk-radar-header">'
         '<div class="risk-radar-title-group">'
         '<span class="risk-radar-eyebrow">LIVE TRIAGE</span>'
-        '<span class="risk-radar-title">Radar Tahap Risiko Eskalasi Wabak Aktif</span>'
+        f'<span class="risk-radar-title">Radar Tahap Risiko Eskalasi Wabak Aktif ({fmt_date_short(report_date)})</span>'
         '<span class="risk-radar-sub">(Arah kursor untuk audit skor • Klik kad untuk buka lokaliti)</span>'
         '</div>'
         '<div class="risk-radar-counts">'
@@ -3470,6 +3541,23 @@ if uploaded_file is not None or df_hist is not None:
             df_current if df_current is not None else df, today_my
         )
 
+        # Segerakkan tarikh laporan pilihan pengguna merentas keseluruhan papan pemuka
+        ds_sig = f"{data_ref_date.strftime('%Y%m%d')}_{len(df)}"
+        if st.session_state.get("rep_date_ds_sig") != ds_sig:
+            st.session_state.rep_date_ds_sig = ds_sig
+            st.session_state.persistent_rep_date = data_ref_date.date()
+
+        def on_rep_date_change():
+            picked = st.session_state.get("sw_report_date_picker")
+            if picked is not None:
+                st.session_state.persistent_rep_date = picked
+
+        def reset_rep_date_to_latest():
+            st.session_state.persistent_rep_date = data_ref_date.date()
+            st.session_state.pop("sw_report_date_picker", None)
+
+        active_rep_ts = pd.Timestamp(st.session_state.persistent_rep_date).normalize()
+
         if uploaded_file is not None and df_hist is not None:
             st.success(
                 f"✅ **Data Disatukan:** Rekod sejarah 5 tahun + fail terkini `{uploaded_file.name}` berjaya digabungkan (**{len(df):,} jumlah rekod**)."
@@ -3486,65 +3574,57 @@ if uploaded_file is not None or df_hist is not None:
         embedded_gemini_key = get_embedded_gemini_key()
 
         # =========================================================
-        # JALUR KPI EKSEKUTIF TERATAS (5 KAD LIQUID-GLASS)
+        # JALUR KPI EKSEKUTIF TERATAS (5 KAD LIQUID-GLASS — DINAMIK MENGIKUT TARIKH LAPORAN)
         # =========================================================
-        curr_yr = data_ref_date.year
-        df_curr_yr = df[df["Tarikh Daftar"].dt.year == curr_yr].copy()
-        if df_curr_yr.empty:
-            df_curr_yr = df.copy()
-            yr_disp = "Keseluruhan"
-        else:
-            yr_disp = str(curr_yr)
+        t_ref_global = (
+            df["Tkh Notifikasi"].fillna(df["Tarikh Daftar"]).dt.normalize()
+            if "Tkh Notifikasi" in df.columns
+            else df["Tarikh Daftar"].dt.normalize()
+        )
+        df_upto_rep = df[
+            t_ref_global.isna() | (t_ref_global <= active_rep_ts)
+        ].copy()
+
+        curr_yr = active_rep_ts.year
+        df_curr_yr = df_upto_rep[
+            (df_upto_rep["Tarikh Daftar"].dt.year == curr_yr)
+            & (df_upto_rep["Tarikh Daftar"].dt.normalize() <= active_rep_ts)
+        ].copy()
+        yr_disp = str(curr_yr)
 
         tot_kes_yr = len(df_curr_yr)
         kes_wabak_cnt = int((df_curr_yr["Jenis Kes"] == "Wabak").sum())
         kes_satu_cnt = int((df_curr_yr["Jenis Kes"] == "Satu Kes").sum())
 
-        df_aktif_all = df[
-            (df["Jenis Kes"] == "Wabak")
-            & (df["Wabak Status"].notna())
-            & (
-                ~df["Wabak Status"]
-                .astype(str)
-                .str.contains("Tamat", case=False, na=False)
-            )
-        ].copy()
-        n_active_outbreaks = int(df_aktif_all["Wabak No"].nunique())
-        n_hotspot = int(
-            df_aktif_all[
-                df_aktif_all["Wabak Status"]
-                .astype(str)
-                .str.contains("Hotspot", case=False, na=False)
-            ]["Wabak No"].nunique()
+        snaps_top = get_outbreak_snapshots_as_of(df, active_rep_ts, data_ref_date)
+        active_snaps_top = [s for s in snaps_top if not s["is_ended"]]
+        n_active_outbreaks = len(active_snaps_top)
+        n_hotspot = sum(
+            1 for s in active_snaps_top if "HOTSPOT" in s["status_upper"]
         )
-        n_tak_terkawal = int(
-            df_aktif_all[
-                df_aktif_all["Wabak Status"]
-                .astype(str)
-                .str.contains("Tak Terkawal", case=False, na=False)
-            ]["Wabak No"].nunique()
+        n_tak_terkawal = sum(
+            1 for s in active_snaps_top if "TAK TERKAWAL" in s["status_upper"]
         )
         n_crit_tier = n_hotspot + n_tak_terkawal
 
-        t_ref_global = (
-            df["Tkh Notifikasi"].fillna(df["Tarikh Daftar"])
-            if "Tkh Notifikasi" in df.columns
-            else df["Tarikh Daftar"]
-        )
         c_last7 = int(
             (
-                (t_ref_global >= (data_ref_date - pd.Timedelta(days=6)))
-                & (t_ref_global <= data_ref_date)
+                (t_ref_global >= (active_rep_ts - pd.Timedelta(days=6)))
+                & (t_ref_global <= active_rep_ts)
             ).sum()
         )
         c_prev7 = int(
             (
-                (t_ref_global >= (data_ref_date - pd.Timedelta(days=13)))
-                & (t_ref_global <= (data_ref_date - pd.Timedelta(days=7)))
+                (t_ref_global >= (active_rep_ts - pd.Timedelta(days=13)))
+                & (t_ref_global <= (active_rep_ts - pd.Timedelta(days=7)))
             ).sum()
         )
         mom_7d_pct = ((c_last7 - c_prev7) / max(c_prev7, 1)) * 100
-        mom_7d_str = f"{mom_7d_pct:+.1f}%"
+        mom_7d_str = (
+            f"+{c_last7} kes baharu"
+            if (c_prev7 == 0 and c_last7 > 0)
+            else f"{mom_7d_pct:+.1f}%"
+        )
         mom_color = (
             "#e11d48"
             if mom_7d_pct > 10
@@ -3794,14 +3874,30 @@ if uploaded_file is not None or df_hist is not None:
             try:
                 bar_c1, bar_c2, bar_c3 = st.columns([1.9, 1.9, 1.4])
                 with bar_c3:
-                    selected_rep_date = st.date_input(
+                    st.date_input(
                         "📅 Tarikh Laporan Jadual:",
-                        value=data_ref_date.date(),
-                        key=f"sw_report_date_{data_ref_date.strftime('%Y%m%d')}_{len(df)}",
+                        value=st.session_state.persistent_rep_date,
+                        key="sw_report_date_picker",
+                        on_change=on_rep_date_change,
                     )
-                active_rep_ts = pd.Timestamp(selected_rep_date).normalize()
 
-                df_sw_tamat, df_sw_aktif = build_status_wabak_tables(df, active_rep_ts)
+                if active_rep_ts != data_ref_date:
+                    snap_c1, snap_c2 = st.columns([3.4, 1.2])
+                    with snap_c1:
+                        st.info(
+                            f"🕒 **Mod Snapshot Tarikh ({fmt_date_short(active_rep_ts)}):** Memaparkan status wabak, KPI atas, radar risiko, peta GPS & highlight setakat **{fmt_date_short(active_rep_ts)}** *(Tarikh terkini dataset: {fmt_date_short(data_ref_date)})*."
+                        )
+                    with snap_c2:
+                        st.button(
+                            f"🔄 Reset ke {fmt_date_short(data_ref_date)}",
+                            key="btn_reset_rep_date",
+                            on_click=reset_rep_date_to_latest,
+                            use_container_width=True,
+                        )
+
+                df_sw_tamat, df_sw_aktif = build_status_wabak_tables(
+                    df, active_rep_ts, data_ref_date
+                )
                 sw_png_bytes = render_status_wabak_png(df_sw_tamat, df_sw_aktif)
                 sw_html, sw_clickable_rows = render_status_wabak_html(
                     df_sw_tamat, df_sw_aktif
@@ -3827,10 +3923,14 @@ if uploaded_file is not None or df_hist is not None:
                         st.image(sw_png_bytes, use_container_width=True)
 
                 front_risk_radar_html, rk_clickable_items = render_front_risk_radar_html(
-                    df, active_rep_ts
+                    df, active_rep_ts, data_ref_date
                 )
                 if front_risk_radar_html:
                     st.markdown(front_risk_radar_html, unsafe_allow_html=True)
+                elif active_rep_ts != data_ref_date:
+                    st.info(
+                        f"ℹ️ Tiada wabak aktif dikesan setakat tarikh laporan **{fmt_date_short(active_rep_ts)}**."
+                    )
 
                 st.markdown(sw_html, unsafe_allow_html=True)
 
@@ -3918,14 +4018,20 @@ if uploaded_file is not None or df_hist is not None:
                         height=0,
                     )
 
-                # --- PETA INTERAKTIF KLUSTER & HOTSPOT GPS MALAYSIA (SERASI PLOTLY 5 & 6) ---
+                # --- PETA INTERAKTIF KLUSTER & HOTSPOT GPS MALAYSIA (DINAMIK MENGIKUT TARIKH LAPORAN) ---
                 st.markdown("---")
-                st.subheader("🗺️ Peta Interaktif Kluster & Hotspot GPS Malaysia (Spatial Surveillance)")
+                st.subheader(
+                    f"🗺️ Peta Interaktif Kluster & Hotspot GPS Malaysia (Setakat {fmt_date_short(active_rep_ts)})"
+                )
 
-                if "Latitud (ISO)" in df.columns and "Lngitud (ISO)" in df.columns:
-                    df_map_src = df.copy()
-                    df_map_src["_lat"] = pd.to_numeric(df_map_src["Latitud (ISO)"], errors="coerce")
-                    df_map_src["_lng"] = pd.to_numeric(df_map_src["Lngitud (ISO)"], errors="coerce")
+                if "Latitud (ISO)" in df_upto_rep.columns and "Lngitud (ISO)" in df_upto_rep.columns:
+                    df_map_src = df_upto_rep.copy()
+                    df_map_src["_lat"] = pd.to_numeric(
+                        df_map_src["Latitud (ISO)"], errors="coerce"
+                    )
+                    df_map_src["_lng"] = pd.to_numeric(
+                        df_map_src["Lngitud (ISO)"], errors="coerce"
+                    )
                     df_map_valid = df_map_src[
                         (df_map_src["_lat"] > 1.0)
                         & (df_map_src["_lat"] < 8.0)
@@ -3934,9 +4040,26 @@ if uploaded_file is not None or df_hist is not None:
                     ].copy()
 
                     if not df_map_valid.empty:
-                        df_map_valid["Status Peta"] = (
-                            df_map_valid["Wabak Status"].fillna("Satu Kes").astype(str).str.strip()
+                        snap_status_map = {
+                            (s["w_no"], s["lok_raw"]): s["status_title"]
+                            for s in snaps_top
+                        }
+
+                        def resolve_map_status(r_m):
+                            if str(r_m.get("Jenis Kes", "")) != "Wabak" or pd.isna(
+                                r_m.get("Wabak No")
+                            ):
+                                return "Satu Kes"
+                            key_m = (
+                                r_m["Wabak No"],
+                                str(r_m.get("Lokaliti (Alamat Semasa)", "")).strip(),
+                            )
+                            return snap_status_map.get(key_m, "Satu Kes")
+
+                        df_map_valid["Status Peta"] = df_map_valid.apply(
+                            resolve_map_status, axis=1
                         )
+
                         map_c1, map_c2, map_c3 = st.columns([2.2, 1.0, 0.9])
                         with map_c1:
                             map_filter_mode = st.radio(
@@ -3966,37 +4089,53 @@ if uploaded_file is not None or df_hist is not None:
 
                         if "Wabak Aktif Sahaja" in map_filter_mode:
                             df_map_filtered = df_map_valid[
-                                (df_map_valid["Jenis Kes"] == "Wabak")
-                                & (~df_map_valid["Status Peta"].str.contains("Tamat", case=False, na=False))
+                                (df_map_valid["Status Peta"] != "Satu Kes")
+                                & (
+                                    ~df_map_valid["Status Peta"].str.contains(
+                                        "Tamat", case=False, na=False
+                                    )
+                                )
                             ]
                         elif "Semua Episod Wabak" in map_filter_mode:
-                            df_map_filtered = df_map_valid[df_map_valid["Jenis Kes"] == "Wabak"]
+                            df_map_filtered = df_map_valid[
+                                df_map_valid["Status Peta"] != "Satu Kes"
+                            ]
                         else:
                             df_map_filtered = df_map_valid
 
                         if not df_map_filtered.empty:
                             lok_gps = df_map_filtered.groupby(
-                                ["Lokaliti (Alamat Semasa)", "Status Peta"], as_index=False
+                                ["Lokaliti (Alamat Semasa)", "Status Peta"],
+                                as_index=False,
                             ).agg(
                                 Lat=("_lat", "median"),
                                 Lng=("_lng", "median"),
                                 Jumlah_Kes=("Notifikasi No", "count"),
                                 Pentadbir=(
                                     "Pihak Pentadbir Lokaliti",
-                                    lambda s: s.dropna().iloc[0] if not s.dropna().empty else "-",
+                                    lambda s: s.dropna().iloc[0]
+                                    if not s.dropna().empty
+                                    else "-",
                                 ),
                             )
                             lok_gps["Lokaliti (Alamat Semasa)"] = lok_gps[
                                 "Lokaliti (Alamat Semasa)"
                             ].apply(clean_locality_display)
 
-                            # Tetapkan pusat koordinat Malaysia secara eksplisit supaya peta tidak pernah terzum ke negara lain / lautan
                             if map_scope_choice == "Seluruh Malaysia":
                                 center_lat, center_lon = 4.2105, 108.9758
                                 map_zoom = 5.4
                             else:
-                                center_lat = float(lok_gps["Lat"].median()) if not lok_gps.empty else 3.1106
-                                center_lon = float(lok_gps["Lng"].median()) if not lok_gps.empty else 101.7221
+                                center_lat = (
+                                    float(lok_gps["Lat"].median())
+                                    if not lok_gps.empty
+                                    else 3.1106
+                                )
+                                center_lon = (
+                                    float(lok_gps["Lng"].median())
+                                    if not lok_gps.empty
+                                    else 101.7221
+                                )
                                 map_zoom = 11.8
 
                             map_color_discrete = {
@@ -4078,58 +4217,31 @@ if uploaded_file is not None or df_hist is not None:
                             st.plotly_chart(
                                 fig_map,
                                 use_container_width=True,
-                                key=f"gps_hotspot_map_{map_filter_mode}_{map_scope_choice}_{map_style_choice}",
+                                key=f"gps_hotspot_map_{map_filter_mode}_{map_scope_choice}_{map_style_choice}_{active_rep_ts.strftime('%Y%m%d')}",
                             )
                         else:
-                            st.info("Tiada koordinat GPS untuk lapisan tapisan ini.")
+                            st.info("Tiada koordinat GPS untuk lapisan tapisan ini pada tarikh dipilih.")
                     else:
-                        st.info("Koordinat GPS sah Malaysia tidak ditemui dalam fail yang dimuat naik.")
+                        st.info("Koordinat GPS sah Malaysia tidak ditemui setakat tarikh dipilih.")
 
-                # --- HIGHLIGHT 1: WABAK AKTIF SEMASA (TOP 5) ---
-                df_aktif = df[
-                    (df["Jenis Kes"] == "Wabak")
-                    & (df["Wabak Status"].notna())
-                    & (~df["Wabak Status"].astype(str).str.contains("Tamat", case=False, na=False))
-                ].copy()
-
+                # --- HIGHLIGHT 1: WABAK AKTIF SEMASA (TOP 5 SETAKAT TARIKH LAPORAN) ---
                 st.markdown("---")
-                st.subheader("🚨 Highlight: Wabak Aktif Semasa (Top 5)")
+                st.subheader(
+                    f"🚨 Highlight: Wabak Aktif Semasa (Top 5 — Setakat {fmt_date_short(active_rep_ts)})"
+                )
 
-                if not df_aktif.empty:
-                    data_wabak_aktif = []
-                    grouped = df_aktif.groupby(["Lokaliti (Alamat Semasa)", "Wabak No"])
-
-                    for (lokaliti, wabak_no), group in grouped:
-                        jumlah_k = len(group)
-                        t_ser = (
-                            group["Tkh Notifikasi"].fillna(group["Tarikh Daftar"])
-                            if "Tkh Notifikasi" in group.columns
-                            else group["Tarikh Daftar"]
-                        )
-                        tarikh_kes = t_ser.dropna().sort_values().tolist()
-
-                        if len(tarikh_kes) >= 2:
-                            tarikh_mula = tarikh_kes[1]
-                        elif len(tarikh_kes) == 1:
-                            tarikh_mula = tarikh_kes[0]
-                        else:
-                            continue
-
-                        tempoh_h = max((active_rep_ts - tarikh_mula).days, 1)
-                        vel = jumlah_k / tempoh_h
-                        c_7d = int((t_ser >= (active_rep_ts - pd.Timedelta(days=6))).sum())
-
-                        data_wabak_aktif.append(
-                            {
-                                "Lokaliti": lokaliti,
-                                "Wabak No": wabak_no,
-                                "Jumlah Kes": jumlah_k,
-                                "Tempoh (Hari)": tempoh_h,
-                                "Velocity": vel,
-                                "Kes 7H": c_7d,
-                            }
-                        )
-
+                if active_snaps_top:
+                    data_wabak_aktif = [
+                        {
+                            "Lokaliti": s["lok_raw"],
+                            "Wabak No": s["w_no"],
+                            "Jumlah Kes": s["jumlah_kes"],
+                            "Tempoh (Hari)": s["tempoh"],
+                            "Velocity": s["jumlah_kes"] / max(s["tempoh"], 1),
+                            "Kes 7H": s["c_7d"],
+                        }
+                        for s in active_snaps_top
+                    ]
                     df_highlight = pd.DataFrame(data_wabak_aktif)
                     c1, c2, c3 = st.columns(3)
 
@@ -4139,7 +4251,7 @@ if uploaded_file is not None or df_hist is not None:
                         for _, row in top_vel.iterrows():
                             st.button(
                                 f"{row['Velocity']:.2f} kes/hari - {row['Lokaliti']}",
-                                key=f"vel_{row['Wabak No']}",
+                                key=f"vel_{row['Wabak No']}_{active_rep_ts.strftime('%Y%m%d')}",
                                 on_click=set_lokaliti_dan_wabak,
                                 args=(row["Lokaliti"], row["Wabak No"]),
                                 use_container_width=True,
@@ -4151,7 +4263,7 @@ if uploaded_file is not None or df_hist is not None:
                         for _, row in top_kes.iterrows():
                             st.button(
                                 f"{row['Jumlah Kes']} Kes - {row['Lokaliti']}",
-                                key=f"kes_{row['Wabak No']}",
+                                key=f"kes_{row['Wabak No']}_{active_rep_ts.strftime('%Y%m%d')}",
                                 on_click=set_lokaliti_dan_wabak,
                                 args=(row["Lokaliti"], row["Wabak No"]),
                                 use_container_width=True,
@@ -4163,19 +4275,28 @@ if uploaded_file is not None or df_hist is not None:
                         for _, row in top_tempoh.iterrows():
                             st.button(
                                 f"{row['Tempoh (Hari)']} Hari - {row['Lokaliti']}",
-                                key=f"tempoh_{row['Wabak No']}",
+                                key=f"tempoh_{row['Wabak No']}_{active_rep_ts.strftime('%Y%m%d')}",
                                 on_click=set_lokaliti_dan_wabak,
                                 args=(row["Lokaliti"], row["Wabak No"]),
                                 use_container_width=True,
                             )
                 else:
-                    st.success("Tiada wabak aktif (semasa) direkodkan buat masa ini.")
+                    st.success(
+                        f"Tiada wabak aktif direkodkan setakat **{fmt_date_short(active_rep_ts)}**."
+                    )
 
-                # --- HIGHLIGHT 2: EPISODE WABAK TERTINGGI (TOP 10) ---
+                # --- HIGHLIGHT 2: EPISODE WABAK TERTINGGI (TOP 10 SETAKAT TARIKH LAPORAN) ---
                 st.markdown("---")
-                st.subheader("🔁 Highlight: Kekerapan Episode Wabak Tertinggi (Top 10)")
+                st.subheader(
+                    f"🔁 Highlight: Kekerapan Episode Wabak Tertinggi (Top 10 — Setakat {fmt_date_short(active_rep_ts)})"
+                )
 
-                top10_kekerapan = kekerapan_wabak.nlargest(10)
+                ep_counts_rep = pd.Series(dtype=int)
+                if snaps_top:
+                    ep_counts_rep = (
+                        pd.Series([s["lok_raw"] for s in snaps_top]).value_counts()
+                    )
+                top10_kekerapan = ep_counts_rep.nlargest(10)
 
                 if not top10_kekerapan.empty and top10_kekerapan.max() > 0:
                     top10_kekerapan = top10_kekerapan[top10_kekerapan > 0]
@@ -4187,7 +4308,7 @@ if uploaded_file is not None or df_hist is not None:
                         with cols1[i]:
                             st.button(
                                 f"**{count} Episode**\n\n{lokaliti}",
-                                key=f"kekerapan1_{lokaliti}",
+                                key=f"kekerapan1_{lokaliti}_{active_rep_ts.strftime('%Y%m%d')}",
                                 on_click=set_lokaliti_sahaja,
                                 args=(lokaliti,),
                                 use_container_width=True,
@@ -4200,13 +4321,13 @@ if uploaded_file is not None or df_hist is not None:
                             with cols2[i - 5]:
                                 st.button(
                                     f"**{count} Episode**\n\n{lokaliti}",
-                                    key=f"kekerapan2_{lokaliti}",
+                                    key=f"kekerapan2_{lokaliti}_{active_rep_ts.strftime('%Y%m%d')}",
                                     on_click=set_lokaliti_sahaja,
                                     args=(lokaliti,),
                                     use_container_width=True,
                                 )
                 else:
-                    st.info("Tiada rekod episode wabak dikesan buat masa ini.")
+                    st.info("Tiada rekod episode wabak dikesan setakat tarikh dipilih.")
             except Exception as tab1_err:
                 st.error(f"Ralat pada paparan Status Harian / Peta: {tab1_err}")
 
